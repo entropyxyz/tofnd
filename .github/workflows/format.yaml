@@ -3,34 +3,38 @@ name: Formatting
 on:
   - pull_request
 
+# Least privilege: this workflow only reads the code. Without an explicit block the job would receive
+# the repository default, which for many repositories is a write-scoped GITHUB_TOKEN.
+permissions:
+  contents: read
+
 jobs:
   format:
     strategy:
       matrix:
         os:
-          # - ubuntu-18.04          
-          - macos-10.15          
+          # macos-10.15 was removed from GitHub-hosted runners, so this workflow could no longer start
+          # at all - tofnd effectively had no formatting check. It also does not need macOS: `cargo fmt`
+          # is platform independent.
+          - ubuntu-22.04
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - uses: webfactory/ssh-agent@v0.5.1
-        with:
-            ssh-private-key: ${{ secrets.CICD_RSA_KEY }}
+      # The `webfactory/ssh-agent` step that used to be here loaded `secrets.CICD_RSA_KEY` into a job
+      # triggered by `pull_request`. Nothing in this repository needs it: the only submodule
+      # (`proto`) and every git dependency in Cargo.toml are public HTTPS URLs. It has been removed
+      # rather than left available to code under review.
 
+      # `actions-rs/toolchain` and `actions-rs/cargo` are archived and unmaintained, and pinned to a
+      # mutable major tag. GitHub-hosted runners ship rustup, so the toolchain is selected directly.
       - name: Install stable toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          profile: minimal
-          toolchain: stable
-          override: true
-          components: rustfmt, clippy
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup default stable
 
       - name: Run cargo fmt
-        uses: actions-rs/cargo@v1
-        with:
-          command: fmt
-          args: --all -- --check
+        run: cargo fmt --all -- --check

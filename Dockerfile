@@ -1,6 +1,11 @@
-# syntax=docker/dockerfile:experimental
+# syntax=docker/dockerfile:1
 
-FROM rust:latest as builder
+# `rust:latest` floats: two builds of the same tofnd commit could use different compiler versions, and a
+# compromised or simply changed upstream tag silently changes the toolchain that produces the binary
+# handling private key material. Pinning to the 1.x line on a fixed Debian release keeps the build
+# reproducible enough to reason about; pinning by digest (`rust:1-bullseye@sha256:...`) is stronger and is
+# the recommended follow-up, but a digest cannot be obtained without registry access.
+FROM rust:1-bullseye as builder
 
 RUN set -ex \
   && apt-get update \

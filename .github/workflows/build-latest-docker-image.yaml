@@ -6,16 +6,22 @@ on:
       - main
   workflow_dispatch:
 
+# Least privilege at the top level; the job below needs no write scope on the repository, it pushes to
+# ECR with its own credentials.
+permissions:
+  contents: read
+
 jobs:
   build-and-push-latest-docker-image:
     strategy:
       matrix:
         os:
-          - ubuntu-18.04
+          # ubuntu-18.04 was removed from GitHub-hosted runners, so this workflow could no longer start.
+          - ubuntu-22.04
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code and submodule
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
         with:
           submodules: recursive
 
@@ -30,10 +36,13 @@ jobs:
             TAG=$(echo $BRANCH_NAME | tr "/" "-")
           fi
 
-          echo '::set-output name=TAG::'$TAG
+          # `::set-output` was disabled by GitHub; write to $GITHUB_OUTPUT instead.
+          echo "TAG=$TAG" >> "$GITHUB_OUTPUT"
 
+      # Needed by `docker build --ssh default` in `make docker-image`. This workflow runs only on pushes
+      # to `main` and on manual dispatch, so the key is never exposed to unreviewed pull-request code.
       - name: Install SSH key
-        uses: webfactory/ssh-agent@v0.4.1
+        uses: webfactory/ssh-agent@v0.9.0
         with:
           ssh-private-key: ${{ secrets.CICD_RSA_KEY }}
 
@@ -41,6 +50,10 @@ jobs:
         run: |
           make docker-image
 
+      # SECURITY: this uses long-lived AWS access keys. The recommended replacement is an OIDC trust
+      # relationship (`permissions: id-token: write` plus `aws-actions/configure-aws-credentials` with
+      # `role-to-assume`), which removes the stored secret entirely. That requires an IAM role ARN that
+      # only the repository owner can create, so it is not changed here.
       - name: Push to ECR (latest)
         uses: jwalton/gh-ecr-push@v1
         with:

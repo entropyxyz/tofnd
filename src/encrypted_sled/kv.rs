@@ -94,7 +94,13 @@ impl EncryptedDb {
     }
 
     /// create a new [EncryptedRecord] containing an encrypted value and a newly derived random nonce
-    fn encrypt<V>(&self, value: V) -> EncryptedDbResult<EncryptedRecord>
+    ///
+    /// The kv key is passed as additional authenticated data, which binds the ciphertext to the key it
+    /// is stored under. Without that binding the AEAD only proves that a record was produced by
+    /// somebody holding the password; anyone who can write to the sled file can move a record from one
+    /// key to another and it still decrypts. In this database the keys are key UIDs and mnemonic
+    /// identifiers, so such a swap makes a node use one key's secret share under another key's name.
+    fn encrypt<V>(&self, aad: &[u8], value: V) -> EncryptedDbResult<EncryptedRecord>
     where
         V: Into<IVec>,
     {
@@ -104,7 +110,7 @@ impl EncryptedDb {
 
         // encrypt value
         self.cipher
-            .encrypt_in_place(&nonce, b"", &mut value)
+            .encrypt_in_place(&nonce, aad, &mut value)
             .map_err(|e| Encryption(e.to_string()))?;
 
         // return record
@@ -112,24 +118,39 @@ impl EncryptedDb {
     }
 
     /// derive a decrypted value from a [EncryptedRecord] containing an encrypted value and a random nonce
-    fn decrypt_record_value(&self, record: EncryptedRecord) -> EncryptedDbResult<IVec> {
-        let (mut value, nonce) = record.into();
+    ///
+    /// Records written before the key binding described in [`Self::encrypt`] was introduced have an
+    /// empty AAD, so decryption falls back to that on failure. Dropping the fallback would make every
+    /// existing database - including the one holding the operator's mnemonic and key shares -
+    /// undecryptable, which is a worse outcome than the swap it prevents. Records are rewritten with
+    /// the binding as they are updated.
+    fn decrypt_record_value(
+        &self,
+        aad: &[u8],
+        record: EncryptedRecord,
+    ) -> EncryptedDbResult<IVec> {
+        let (value, nonce) = record.into();
 
-        // decrypt value
+        let mut bound = value.clone();
+        if self.cipher.decrypt_in_place(&nonce, aad, &mut bound).is_ok() {
+            return Ok(bound.into());
+        }
+
+        let mut legacy = value;
         self.cipher
-            .decrypt_in_place(&nonce, b"", &mut value)
+            .decrypt_in_place(&nonce, b"", &mut legacy)
             .map_err(|e| Decryption(e.to_string()))?;
 
         // return decrypted value
-        Ok(value.into())
+        Ok(legacy.into())
     }
 
     /// derive a decrypted value from [EncryptedRecord] bytes
-    fn decrypt(&self, record_bytes: Option<IVec>) -> EncryptedDbResult<Option<IVec>> {
+    fn decrypt(&self, aad: &[u8], record_bytes: Option<IVec>) -> EncryptedDbResult<Option<IVec>> {
         let res = match record_bytes {
             Some(record_bytes) => {
                 let record = EncryptedRecord::from_bytes(&record_bytes)?;
-                let decrypted_value_bytes = self.decrypt_record_value(record)?;
+                let decrypted_value_bytes = self.decrypt_record_value(aad, record)?;
                 Some(decrypted_value_bytes)
             }
             None => None,
@@ -143,9 +164,9 @@ impl EncryptedDb {
         K: AsRef<[u8]>,
         V: Into<IVec>,
     {
-        let record = self.encrypt(value)?;
+        let record = self.encrypt(key.as_ref(), value)?;
         let prev_record_bytes_opt = self.kv.insert(&key, record.to_bytes()?)?;
-        self.decrypt(prev_record_bytes_opt)
+        self.decrypt(key.as_ref(), prev_record_bytes_opt)
     }
 
     /// Retrieve and decrypt a value from the `Tree` if it exists.
@@ -154,7 +175,7 @@ impl EncryptedDb {
         K: AsRef<[u8]>,
     {
         let bytes_opt = self.kv.get(&key)?;
-        self.decrypt(bytes_opt)
+        self.decrypt(key.as_ref(), bytes_opt)
     }
 
     /// Returns `true` if the `Tree` contains a value for the specified key.
@@ -171,7 +192,7 @@ impl EncryptedDb {
         K: AsRef<[u8]>,
     {
         let prev_val = self.kv.remove(&key)?;
-        self.decrypt(prev_val)
+        self.decrypt(key.as_ref(), prev_val)
     }
 
     /// Returns true if the database was recovered from a previous process.

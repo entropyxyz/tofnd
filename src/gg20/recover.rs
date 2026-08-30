@@ -146,24 +146,36 @@ impl Gg20Service {
         keygen_init_sanitized: KeygenInitSanitized,
         secret_key_shares: Vec<SecretKeyShare>,
     ) -> TofndResult<()> {
-        // try to make a reservation
-        let reservation = self
-            .kv_manager
-            .kv()
-            .reserve_key(keygen_init_sanitized.new_key_uid)
-            .await
-            .map_err(|err| anyhow!("failed to complete reservation: {}", err))?;
         // acquire kv-data
+        //
+        // The record is built *before* the reservation is made. The serialization below is fallible,
+        // and it used to be performed inside the `put` argument list, after the reservation had already
+        // been moved into the call: a failure returned early and dropped the reservation without
+        // unreserving it, leaving the key UID occupied by the empty placeholder value. Since
+        // `handle_reserve` refuses to reserve an existing key, that key UID could never be recovered
+        // into again. Reserving only once there is something to store removes the failure window
+        // entirely.
+        let key_uid = keygen_init_sanitized.new_key_uid;
         let kv_data = PartyInfo::get_party_info(
             secret_key_shares,
             keygen_init_sanitized.party_uids,
             keygen_init_sanitized.party_share_counts,
             keygen_init_sanitized.my_index,
         );
+        let kv_data: Vec<u8> = kv_data.try_into()?;
+
+        // try to make a reservation
+        let reservation = self
+            .kv_manager
+            .kv()
+            .reserve_key(key_uid)
+            .await
+            .map_err(|err| anyhow!("failed to complete reservation: {}", err))?;
+
         // try writing the data to the kv-store
         self.kv_manager
             .kv()
-            .put(reservation, kv_data.try_into()?)
+            .put(reservation, kv_data)
             .await
             .map_err(|err| anyhow!("failed to update kv store: {}", err))
     }

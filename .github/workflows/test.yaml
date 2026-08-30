@@ -3,30 +3,33 @@ name: Testing
 on:
   - pull_request
 
+# Least privilege: the test job only needs to read the code.
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
       matrix:
         os:
-          # - ubuntu-18.04          
-          - macos-10.15          
+          # macos-10.15 was removed from GitHub-hosted runners, so this job could no longer start: the
+          # test suite was not running on any pull request.
+          - ubuntu-22.04
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code and submodule
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - uses: webfactory/ssh-agent@v0.5.1
-        with:
-            ssh-private-key: ${{ secrets.CICD_RSA_KEY }}
+      # The `secrets.CICD_RSA_KEY` ssh-agent step was removed: this is a `pull_request` job, and every
+      # submodule and dependency is fetched over public HTTPS.
 
+      # Replaces the archived `actions-rs/toolchain` action with rustup, preinstalled on the runner.
       - name: Install stable toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          profile: minimal
-          toolchain: stable
-          override: true
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
 
       - name: Run cargo test
         run: cargo test --release --all-features

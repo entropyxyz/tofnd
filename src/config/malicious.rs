@@ -37,6 +37,19 @@ pub(super) const AVAILABLE_BEHAVIOURS: [&str; 20] = [
     "R7BadSI",
 ];
 
+/// Keygen behaviours selectable on the command line.
+///
+/// The victim-carrying variants of [`KeygenBehaviour`] are omitted: the `malicious` subcommand has a
+/// single `victim` argument, and reusing it for keygen would silently reinterpret a sign victim share
+/// id as a keygen victim share id.
+pub(super) const AVAILABLE_KEYGEN_BEHAVIOURS: [&str; 5] = [
+    "Honest",
+    "R1BadCommit",
+    "R1BadEncryptionKeyProof",
+    "R1BadZkSetupProof",
+    "R3BadXIWitness",
+];
+
 pub fn get_behaviour_matches(app: App) -> TofndResult<Behaviours> {
     // TODO: if we want to read all available behaviours from tofn automatically,
     // we should add strum (https://docs.rs/strum) to iterate over enums and
@@ -46,6 +59,7 @@ pub fn get_behaviour_matches(app: App) -> TofndResult<Behaviours> {
 
     // Set a default behaviour
     let mut sign_behaviour = "Honest";
+    let mut keygen_behaviour = "Honest";
     let mut victim = 0;
     if let Some(matches) = matches.subcommand_matches("malicious") {
         sign_behaviour = matches
@@ -55,12 +69,37 @@ pub fn get_behaviour_matches(app: App) -> TofndResult<Behaviours> {
             .value_of("victim")
             .ok_or_else(|| anyhow!("victim value"))?
             .parse::<usize>()?;
+        // optional: absent means the keygen behaviour stays honest
+        if let Some(value) = matches.value_of("keygen-behaviour") {
+            keygen_behaviour = value;
+        }
     }
 
-    // TODO: parse keygen malicious types as well
-    let keygen = KeygenBehaviour::R1BadCommit;
+    // The keygen behaviour used to be hard-coded to `KeygenBehaviour::R1BadCommit`, so any build with
+    // the `malicious` feature enabled sent a corrupted round-1 commitment in *every* keygen - even when
+    // no `malicious` subcommand was given and even when the selected behaviour was "Honest". That makes
+    // keygen unconditionally fail for such a build, and hides genuine misbehaviour of other parties
+    // behind this party's own fault. It is now selected explicitly and defaults to honest, like the sign
+    // behaviour.
+    let keygen = match_string_to_keygen_behaviour(keygen_behaviour);
     let sign = match_string_to_behaviour(sign_behaviour, victim);
     Ok(Behaviours { keygen, sign })
+}
+
+/// Map a command-line name to a keygen behaviour.
+///
+/// Unknown names map to `Honest` rather than to a fault, matching
+/// [`match_string_to_behaviour`]; clap already restricts the value to
+/// [`AVAILABLE_KEYGEN_BEHAVIOURS`].
+fn match_string_to_keygen_behaviour(behaviour: &str) -> KeygenBehaviour {
+    use KeygenBehaviour::*;
+    match behaviour {
+        "R1BadCommit" => R1BadCommit,
+        "R1BadEncryptionKeyProof" => R1BadEncryptionKeyProof,
+        "R1BadZkSetupProof" => R1BadZkSetupProof,
+        "R3BadXIWitness" => R3BadXIWitness,
+        _ => Honest,
+    }
 }
 
 fn match_string_to_behaviour(behaviour: &str, victim: usize) -> SignBehaviour {

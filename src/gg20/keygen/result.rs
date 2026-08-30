@@ -23,11 +23,19 @@ use tonic::Status;
 // error handling
 use crate::TofndResult;
 use anyhow::anyhow;
+use tracing::error;
 
 use std::convert::TryInto;
 
 impl Gg20Service {
     /// aggregate results from all keygen threads, create a record and insert it in the KvStore
+    ///
+    /// This function owns `key_uid_reservation` and is the only place that releases it, so it must
+    /// release it on *every* path. Previously only a failure of `aggregate_keygen_outputs` unreserved
+    /// the key; a protocol fault reported by `process_keygen_outputs`, a failure to build recovery info,
+    /// or a failed conversion of the record left the reservation in place. Because `handle_reserve`
+    /// refuses to reserve an existing key, that key UID was then permanently unusable - a retry of the
+    /// same keygen would fail at initialization - even though nothing had been stored under it.
     pub(super) async fn aggregate_results(
         &self,
         aggregator_receivers: Vec<oneshot::Receiver<TofndKeygenOutput>>,
@@ -35,25 +43,76 @@ impl Gg20Service {
         key_uid_reservation: KeyReservation,
         keygen_init: KeygenInitSanitized,
     ) -> TofndResult<()> {
-        // wait all keygen threads and aggregate results
-        // can't use `map_err` because of `.await` func :(
-        let keygen_outputs = match Self::aggregate_keygen_outputs(aggregator_receivers).await {
-            Ok(keygen_outputs) => keygen_outputs,
+        // Build everything that is stored under the reservation. Any error here means nothing will be
+        // stored, so the reservation is released before returning.
+        let record = self
+            .build_keygen_record(aggregator_receivers, stream_out_sender, &keygen_init)
+            .await;
+
+        let (pub_key, group_recover_info, private_recover_info, kv_data) = match record {
+            Ok(record) => record,
             Err(err) => {
                 self.kv_manager
                     .kv()
                     .unreserve_key(key_uid_reservation)
                     .await;
-                return Err(anyhow!(
-                    "Error at Keygen output aggregation. Unreserving key {}",
-                    err
-                ));
+                return Err(err);
+            }
+        };
+
+        // try to put data inside kv store
+        //
+        // `put` consumes the reservation: on failure the placeholder value stays in the store and
+        // cannot be unreserved any more, so the error is logged explicitly rather than silently
+        // propagated. A `put` fails either because the kv actor task is gone - in which case no
+        // recovery is possible anyway - or because the reservation is not in the expected state.
+        if let Err(err) = self.kv_manager.kv().put(key_uid_reservation, kv_data).await {
+            error!(
+                "failed to store the key share for key uid <{}>: {}. The key uid remains reserved \
+                 and must be cleared before it can be reused.",
+                keygen_init.new_key_uid, err
+            );
+            return Err(anyhow!(err));
+        }
+
+        // try to send result
+        Ok(
+            stream_out_sender.send(Ok(proto::MessageOut::new_keygen_result(
+                &keygen_init.party_uids,
+                Ok(proto::KeygenOutput {
+                    pub_key,
+                    group_recover_info,
+                    private_recover_info,
+                }),
+            )))?,
+        )
+    }
+
+    /// Wait for all keygen threads, validate their outputs, and assemble both the client response
+    /// fields and the record to be stored in the kv store.
+    ///
+    /// Separated from [`Self::aggregate_results`] so that a single error path there covers every
+    /// fallible step that happens while the key-UID reservation is still held.
+    #[allow(clippy::type_complexity)]
+    async fn build_keygen_record(
+        &self,
+        aggregator_receivers: Vec<oneshot::Receiver<TofndKeygenOutput>>,
+        stream_out_sender: &mut mpsc::UnboundedSender<Result<proto::MessageOut, Status>>,
+        keygen_init: &KeygenInitSanitized,
+    ) -> TofndResult<(BytesVec, BytesVec, BytesVec, Vec<u8>)> {
+        // wait all keygen threads and aggregate results
+        // can't use `map_err` because of `.await` func :(
+        let keygen_outputs = match Self::aggregate_keygen_outputs(aggregator_receivers).await {
+            Ok(keygen_outputs) => keygen_outputs,
+            Err(err) => {
+                // The caller releases the reservation for every error returned from here.
+                return Err(anyhow!("Error at Keygen output aggregation: {}", err));
             }
         };
 
         // try to process keygen outputs
         let (pub_key, group_recover_info, secret_key_shares) =
-            Self::process_keygen_outputs(&keygen_init, keygen_outputs, stream_out_sender)?;
+            Self::process_keygen_outputs(keygen_init, keygen_outputs, stream_out_sender)?;
 
         // try to retrieve private recovery info from all shares
         let private_recover_info =
@@ -67,24 +126,12 @@ impl Gg20Service {
             keygen_init.my_index,
         );
 
-        // try to put data inside kv store
-        self.kv_manager
-            .kv()
-            .put(key_uid_reservation, kv_data.try_into()?)
-            .await
-            .map_err(|err| anyhow!(err))?;
+        // The conversion is done here, before the reservation is consumed by `put`, because it can
+        // fail: performing it inside the `put` argument list dropped the reservation without releasing
+        // it. `KvValue` is private to [crate::kv_manager], so its underlying `Vec<u8>` is named here.
+        let kv_data: Vec<u8> = kv_data.try_into()?;
 
-        // try to send result
-        Ok(
-            stream_out_sender.send(Ok(proto::MessageOut::new_keygen_result(
-                &keygen_init.party_uids,
-                Ok(proto::KeygenOutput {
-                    pub_key,
-                    group_recover_info,
-                    private_recover_info,
-                }),
-            )))?,
-        )
+        Ok((pub_key, group_recover_info, private_recover_info, kv_data))
     }
 
     /// iterate all keygen outputs, and return data that need to be permenantly stored

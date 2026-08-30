@@ -113,7 +113,17 @@ pub fn parse_args() -> TofndResult<Config> {
                     .possible_values(&AVAILABLE_BEHAVIOURS)
                     .help("malicious behaviour"),
             )
-            .arg(Arg::new("victim").required(true).help("victim")),
+            .arg(Arg::new("victim").required(true).help("victim"))
+            .arg(
+                // Optional, and honest when omitted. The keygen behaviour used to be hard-coded to a
+                // fault, which made every `malicious`-feature build fail keygen unconditionally.
+                Arg::new("keygen-behaviour")
+                    .long("keygen-behaviour")
+                    .required(false)
+                    .takes_value(true)
+                    .possible_values(&AVAILABLE_KEYGEN_BEHAVIOURS)
+                    .help("malicious keygen behaviour (default: Honest)"),
+            ),
     );
     #[cfg(feature = "malicious")]
     let behaviours = get_behaviour_matches(app.clone())?;

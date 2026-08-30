@@ -31,8 +31,15 @@ where
     K: Clone,
 {
     // set up counters for logging
+    //
+    // `total_num_of_shares` is derived from caller-supplied `party_share_counts`, so it can be zero
+    // (an empty slice, or a slice of zeros). The expression below is n(n-1), which for n == 0
+    // evaluates `0 - 1` on a `usize`: that panics in a debug build and wraps to `usize::MAX` in a
+    // release build, turning a bad request into either a crashed task or a message counter that can
+    // never be reached. `saturating_sub` keeps the count at zero for n == 0 and is exact for every
+    // other n.
     let total_num_of_shares = party_share_counts.iter().fold(0, |acc, s| acc + *s);
-    let total_round_p2p_msgs = total_num_of_shares * (total_num_of_shares - 1); // total number of messages is n(n-1)
+    let total_round_p2p_msgs = total_num_of_shares * total_num_of_shares.saturating_sub(1); // total number of messages is n(n-1)
 
     let mut round_count = 0;
     while let Protocol::NotDone(mut round) = party {

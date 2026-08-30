@@ -10,10 +10,15 @@ on:
 
 jobs:
   release:
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-22.04
+    # This job pushes an empty commit, a tag and possibly a release branch, so it needs write access to
+    # the repository contents - but nothing more. Declaring it explicitly keeps the job from inheriting a
+    # broader default token scope.
+    permissions:
+      contents: write
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3.0.1
+        uses: actions/checkout@v4
         with:
           fetch-depth: '0'
           submodules: recursive
