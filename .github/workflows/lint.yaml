@@ -3,40 +3,37 @@ name: Linting
 on:
   - pull_request
 
+# Least privilege: clippy only needs to read the code.
+permissions:
+  contents: read
+
 jobs:
   lint:
     strategy:
       matrix:
         os:
-          # - ubuntu-18.04          
-          - macos-10.15          
+          # macos-10.15 was removed from GitHub-hosted runners, so this job could no longer start and
+          # the lint gate silently stopped running on pull requests.
+          - ubuntu-22.04
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code and submodule
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - uses: webfactory/ssh-agent@v0.5.1
-        with:
-            ssh-private-key: ${{ secrets.CICD_RSA_KEY }}
+      # The `secrets.CICD_RSA_KEY` ssh-agent step was removed: this is a `pull_request` job, and no
+      # submodule or dependency of this repository is fetched over SSH.
 
+      # Replaces the archived `actions-rs/toolchain` and `actions-rs/cargo` actions with rustup, which
+      # is preinstalled on GitHub-hosted runners.
       - name: Install stable toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          profile: minimal
-          toolchain: stable
-          override: true
-          components: rustfmt, clippy
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
 
       - name: Run cargo clippy
-        uses: actions-rs/cargo@v1
-        with:
-          command: clippy
-          args: --all-targets -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Run cargo clippy with all features
-        uses: actions-rs/cargo@v1
-        with:
-          command: clippy
-          args: --all-features --all-targets -- -D warnings
+        run: cargo clippy --all-features --all-targets -- -D warnings
