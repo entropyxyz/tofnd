@@ -14,7 +14,10 @@ use anyhow::anyhow;
 
 use super::{
     proto,
-    types::{KeygenInitSanitized, MAX_PARTY_SHARE_COUNT, MAX_TOTAL_SHARE_COUNT},
+    types::{
+        KeygenInitSanitized, MAX_KEY_UID_LENGTH, MAX_PARTY_SHARE_COUNT, MAX_TOTAL_SHARE_COUNT,
+        MIN_KEY_UID_LENGTH,
+    },
     Gg20Service,
 };
 use crate::kv_manager::KeyReservation;
@@ -109,6 +112,28 @@ impl Gg20Service {
             .map(|i| usize::try_from(*i))
             .collect::<Result<Vec<usize>, _>>()?;
 
+        // The key uid is not only the kv-store key for this key: it is also used verbatim as the session
+        // nonce from which this party's Paillier keypair and ZK setup are derived. tofn requires a nonce
+        // of `SESSION_NONCE_LENGTH_MIN..=SESSION_NONCE_LENGTH_MAX` bytes, so an empty or over-long uid
+        // used to be accepted here and then fail much later, after a reservation had been taken and an
+        // expensive keypair generation had been started. Checking it up front turns that into a clear
+        // rejection.
+        if !(MIN_KEY_UID_LENGTH..=MAX_KEY_UID_LENGTH).contains(&args.new_key_uid.len()) {
+            return Err(anyhow!(
+                "new_key_uid is {} bytes long, but it must be between {} and {} bytes",
+                args.new_key_uid.len(),
+                MIN_KEY_UID_LENGTH,
+                MAX_KEY_UID_LENGTH,
+            ));
+        }
+
+        // A threshold of zero describes a sharing that any single share reconstructs on its own, which
+        // defeats the point of a threshold scheme. The check below (`total_shares <= threshold`) accepts
+        // it, so it is rejected explicitly.
+        if threshold == 0 {
+            return Err(anyhow!("threshold must be at least 1"));
+        }
+
         // if share_counts are not provided, fall back to 1 share per party
         if party_share_counts.is_empty() {
             party_share_counts = vec![1; args.party_uids.len()];
@@ -133,12 +158,17 @@ impl Gg20Service {
         }
 
         // if party's shares are above max, return error
-        for party_share_count in &party_share_counts {
+        //
+        // The offending party is reported, rather than always `my_index`: the loop can flag any party,
+        // and the message used to read the raw `args.party_share_counts` at `my_index`, which is a
+        // different vector from the one being checked and is empty whenever the default of one share per
+        // party was applied.
+        for (party_index, party_share_count) in party_share_counts.iter().enumerate() {
             if *party_share_count > MAX_PARTY_SHARE_COUNT {
                 return Err(anyhow!(
                     "party {} has {} shares, but maximum number of shares per party is {}.",
-                    args.party_uids[my_index],
-                    args.party_share_counts[my_index],
+                    args.party_uids[party_index],
+                    party_share_count,
                     MAX_PARTY_SHARE_COUNT,
                 ));
             }
@@ -155,7 +185,7 @@ impl Gg20Service {
             return Err(anyhow!(
                 "total shares count is {}, but maximum number of share count is {}.",
                 total_shares,
-                MAX_PARTY_SHARE_COUNT,
+                MAX_TOTAL_SHARE_COUNT,
             ));
         }
 
@@ -345,6 +375,46 @@ mod tests {
             party_share_counts: vec![MAX_TOTAL_SHARE_COUNT as u32, 1], // total share count is more than max total shares
             my_party_index: 0,
             threshold: 1,
+        };
+        assert!(Gg20Service::keygen_sanitize_args(raw_keygen_init).is_err());
+
+        // an empty key uid is too short to be used as a session nonce
+        let raw_keygen_init = proto::KeygenInit {
+            new_key_uid: String::new(),
+            party_uids: vec!["party_1".to_owned(), "party_2".to_owned()],
+            party_share_counts: vec![1, 1],
+            my_party_index: 0,
+            threshold: 1,
+        };
+        assert!(Gg20Service::keygen_sanitize_args(raw_keygen_init).is_err());
+
+        // a key uid one byte below the minimum length is rejected
+        let raw_keygen_init = proto::KeygenInit {
+            new_key_uid: "a".repeat(MIN_KEY_UID_LENGTH - 1),
+            party_uids: vec!["party_1".to_owned(), "party_2".to_owned()],
+            party_share_counts: vec![1, 1],
+            my_party_index: 0,
+            threshold: 1,
+        };
+        assert!(Gg20Service::keygen_sanitize_args(raw_keygen_init).is_err());
+
+        // a key uid one byte above the maximum length is rejected
+        let raw_keygen_init = proto::KeygenInit {
+            new_key_uid: "a".repeat(MAX_KEY_UID_LENGTH + 1),
+            party_uids: vec!["party_1".to_owned(), "party_2".to_owned()],
+            party_share_counts: vec![1, 1],
+            my_party_index: 0,
+            threshold: 1,
+        };
+        assert!(Gg20Service::keygen_sanitize_args(raw_keygen_init).is_err());
+
+        // a threshold of zero would let any single share reconstruct the key
+        let raw_keygen_init = proto::KeygenInit {
+            new_key_uid: "test_uid".to_owned(),
+            party_uids: vec!["party_1".to_owned(), "party_2".to_owned()],
+            party_share_counts: vec![1, 1],
+            my_party_index: 0,
+            threshold: 0,
         };
         assert!(Gg20Service::keygen_sanitize_args(raw_keygen_init).is_err());
     }

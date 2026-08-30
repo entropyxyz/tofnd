@@ -10,6 +10,18 @@ pub(super) type PartyShareCounts = KeygenPartyShareCounts;
 pub const MAX_PARTY_SHARE_COUNT: usize = tofn::gg20::keygen::MAX_PARTY_SHARE_COUNT;
 pub const MAX_TOTAL_SHARE_COUNT: usize = tofn::gg20::keygen::MAX_TOTAL_SHARE_COUNT;
 
+/// Bounds on the length, in bytes, of a keygen's `new_key_uid`.
+///
+/// The key uid is used verbatim as the session nonce that seeds this party's Paillier keypair and ZK
+/// setup derivation (see [crate::gg20::keygen::Gg20Service::prepare_keygen]). tofn rejects a nonce
+/// outside `SESSION_NONCE_LENGTH_MIN..=SESSION_NONCE_LENGTH_MAX`, but those constants are private to
+/// tofn, so the same bounds are mirrored here to reject a bad uid during argument sanitization -
+/// before a kv-store reservation is taken and before an expensive keypair generation is started.
+/// If tofn ever widens or narrows its accepted range, these two values must be updated to match;
+/// being stricter than tofn is safe, being looser only moves the failure later.
+pub const MIN_KEY_UID_LENGTH: usize = 4;
+pub const MAX_KEY_UID_LENGTH: usize = 256;
+
 use crate::TofndResult;
 use anyhow::anyhow;
 use tracing::{info, span, Level, Span};

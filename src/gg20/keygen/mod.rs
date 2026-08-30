@@ -24,6 +24,7 @@ use tofn::{
     collections::TypedUsize,
     gg20::keygen::{
         create_party_keypair_and_zksetup, create_party_keypair_and_zksetup_unsafe, KeygenPartyId,
+        PartyKeygenData,
     },
 };
 
@@ -65,39 +66,31 @@ impl Gg20Service {
         // 2.
         // find my share count to allocate channel vectors
         let my_share_count = keygen_init.my_shares_count();
-        if my_share_count == 0 {
-            return Err(anyhow!(
-                "Party {} has 0 shares assigned",
-                keygen_init.my_index
-            ));
-        }
+
+        // From here on a reservation for `keygen_init.new_key_uid` exists in the kv store, and it is
+        // released only by `aggregate_results` (which consumes it, either storing the key share under
+        // it or unreserving it). Every failure between the reservation and that call must therefore
+        // release it explicitly: a reservation that is dropped without being unreserved leaves the key
+        // UID occupied by the empty placeholder value forever, and `handle_reserve` refuses to reserve
+        // an existing key. The key UID could then never be used again - not even by a retry of the very
+        // same keygen - without manual surgery on the encrypted database. The fallible preparation
+        // steps are grouped into `prepare_keygen` so that a single error path covers all of them.
+        let prepared = self.prepare_keygen(&keygen_init, my_share_count).await;
+
+        let party_keygen_data = match prepared {
+            Ok(party_keygen_data) => party_keygen_data,
+            Err(err) => {
+                self.kv_manager
+                    .kv()
+                    .unreserve_key(key_uid_reservation)
+                    .await;
+                return Err(err);
+            }
+        };
 
         // create in and out channels for each share, and spawn as many threads
         let mut keygen_senders = Vec::with_capacity(my_share_count);
         let mut aggregator_receivers = Vec::with_capacity(my_share_count);
-
-        // computation of (party_keypair, party_zksetup) is intensive so we compute them here once
-        let secret_recovery_key = self.kv_manager.seed().await?;
-        let session_nonce = keygen_init.new_key_uid.as_bytes();
-
-        info!("Generating keypair for party {} ...", keygen_init.my_index);
-
-        let party_id = TypedUsize::<KeygenPartyId>::from_usize(keygen_init.my_index);
-
-        let party_keygen_data = match self.cfg.safe_keygen {
-            true => create_party_keypair_and_zksetup(party_id, &secret_recovery_key, session_nonce),
-            false => create_party_keypair_and_zksetup_unsafe(
-                party_id,
-                &secret_recovery_key,
-                session_nonce,
-            ),
-        }
-        .map_err(|_| anyhow!("Party keypair generation failed"))?;
-
-        info!(
-            "Finished generating keypair for party {}",
-            keygen_init.my_index
-        );
 
         for my_tofnd_subindex in 0..my_share_count {
             // channels for communication between router (sender) and protocol threads (receivers)
@@ -150,5 +143,47 @@ impl Gg20Service {
         .await?;
 
         Ok(())
+    }
+
+    /// Validate the share count and derive this party's Paillier keypair and ZK setup.
+    ///
+    /// Everything here can fail, and every failure happens while a key-UID reservation is held by the
+    /// caller, so these steps are grouped to give [`Self::handle_keygen`] one place to release it.
+    async fn prepare_keygen(
+        &self,
+        keygen_init: &KeygenInitSanitized,
+        my_share_count: usize,
+    ) -> TofndResult<PartyKeygenData> {
+        if my_share_count == 0 {
+            return Err(anyhow!(
+                "Party {} has 0 shares assigned",
+                keygen_init.my_index
+            ));
+        }
+
+        // computation of (party_keypair, party_zksetup) is intensive so we compute them here once
+        let secret_recovery_key = self.kv_manager.seed().await?;
+        let session_nonce = keygen_init.new_key_uid.as_bytes();
+
+        info!("Generating keypair for party {} ...", keygen_init.my_index);
+
+        let party_id = TypedUsize::<KeygenPartyId>::from_usize(keygen_init.my_index);
+
+        let party_keygen_data = match self.cfg.safe_keygen {
+            true => create_party_keypair_and_zksetup(party_id, &secret_recovery_key, session_nonce),
+            false => create_party_keypair_and_zksetup_unsafe(
+                party_id,
+                &secret_recovery_key,
+                session_nonce,
+            ),
+        }
+        .map_err(|_| anyhow!("Party keypair generation failed"))?;
+
+        info!(
+            "Finished generating keypair for party {}",
+            keygen_init.my_index
+        );
+
+        Ok(party_keygen_data)
     }
 }
